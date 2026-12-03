@@ -1,0 +1,114 @@
+name: Upload model to Roblox
+
+# Run it by hand: Actions tab -> "Upload model to Roblox" -> Run workflow.
+# Needs two repository secrets (Settings -> Secrets and variables -> Actions):
+#   ROBLOX_API_KEY  = an Open Cloud API key with Assets read + write
+#   ROBLOX_USER_ID  = your Roblox user ID (the number in your profile link)
+# It only runs when you start it yourself, and nothing here prints the key.
+
+on:
+  workflow_dispatch:
+    inputs:
+      file_path:
+        description: "File in this repo, for example fish.fbx (.fbx .glb .gltf, max 20 MB)"
+        required: true
+        type: string
+      display_name:
+        description: "Model name on Roblox"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v4
+
+      - name: Upload the model to Roblox
+        env:
+          ROBLOX_API_KEY: ${{ secrets.ROBLOX_API_KEY }}
+          ROBLOX_USER_ID: ${{ secrets.ROBLOX_USER_ID }}
+          FILE_PATH: ${{ inputs.file_path }}
+          DISPLAY_NAME: ${{ inputs.display_name }}
+        run: |
+          set -euo pipefail
+          API_BASE="${API_BASE:-https://apis.roblox.com}"
+          POLL_SECONDS="${POLL_SECONDS:-5}"
+          SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+          if [ -z "${ROBLOX_API_KEY:-}" ] || [ -z "${ROBLOX_USER_ID:-}" ]; then
+            echo "Missing secret ROBLOX_API_KEY or ROBLOX_USER_ID (Settings > Secrets and variables > Actions)."
+            exit 1
+          fi
+          if [ ! -f "$FILE_PATH" ]; then
+            echo "File not found in the repo: $FILE_PATH"
+            exit 1
+          fi
+
+          case "$FILE_PATH" in
+            *";"*|*","*|*'"'*) echo "File name must not contain ; , or quotes."; exit 1 ;;
+          esac
+
+          SIZE=$(stat -c %s "$FILE_PATH")
+          if [ "$SIZE" -gt 20000000 ]; then
+            echo "The file is larger than 20 MB ($SIZE bytes)."
+            exit 1
+          fi
+
+          case "${FILE_PATH,,}" in
+            *.fbx) TYPE="model/fbx" ;;
+            *.glb) TYPE="model/gltf-binary" ;;
+            *.gltf) TYPE="model/gltf+json" ;;
+            *) echo "Use a .fbx, .glb or .gltf file."; exit 1 ;;
+          esac
+
+          REQUEST=$(jq -n --arg name "$DISPLAY_NAME" --arg uid "$ROBLOX_USER_ID" \
+            '{assetType: "Model", displayName: $name, description: "Uploaded from GitHub Actions", creationContext: {creator: {userId: $uid}}}')
+
+          echo "Uploading $FILE_PATH ($SIZE bytes) ..."
+          RESPONSE=$(curl -sS --fail-with-body -X POST "$API_BASE/assets/v1/assets" \
+            -H "x-api-key: $ROBLOX_API_KEY" \
+            --form-string "request=$REQUEST" \
+            -F "fileContent=@$FILE_PATH;type=$TYPE") || { echo "Upload request failed:"; echo "$RESPONSE"; exit 1; }
+
+          OP_PATH=$(echo "$RESPONSE" | jq -r '.path // empty')
+          if [ -z "$OP_PATH" ]; then
+            echo "Unexpected answer from Roblox:"
+            echo "$RESPONSE"
+            exit 1
+          fi
+          echo "Operation: $OP_PATH"
+
+          ASSET_ID=""
+          for i in $(seq 1 60); do
+            sleep "$POLL_SECONDS"
+            STATUS=$(curl -sS --fail-with-body "$API_BASE/assets/v1/$OP_PATH" -H "x-api-key: $ROBLOX_API_KEY") || { echo "Status request failed:"; echo "$STATUS"; exit 1; }
+            if [ "$(echo "$STATUS" | jq -r '.done // false')" = "true" ]; then
+              if echo "$STATUS" | jq -e '.error' > /dev/null; then
+                echo "Roblox rejected the upload:"
+                echo "$STATUS" | jq '.error'
+                exit 1
+              fi
+              ASSET_ID=$(echo "$STATUS" | jq -r '.response.assetId // (.response.path // "" | sub("assets/"; ""))')
+              break
+            fi
+            echo "Still processing ($i) ..."
+          done
+
+          if [ -z "$ASSET_ID" ]; then
+            echo "No asset ID yet. Look in Creator Dashboard > Creations > Models in a few minutes."
+            exit 1
+          fi
+
+          echo "ASSET ID: $ASSET_ID"
+          {
+            echo "## Roblox asset ID"
+            echo ""
+            echo "**$ASSET_ID**"
+            echo ""
+            echo "Model: $DISPLAY_NAME"
+          } >> "$SUMMARY_FILE"
