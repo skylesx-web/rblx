@@ -1,0 +1,202 @@
+name: Upload model to Roblox
+
+# Run once: Actions tab -> "Upload model to Roblox" -> Run workflow.
+# file_path accepts:
+#   - a single file:      Pet_02_Squid.fbx
+#   - a folder:           pets
+#   - comma-separated:    a.fbx, b.glb, c.gltf
+# Needs two repository secrets (Settings -> Secrets and variables -> Actions):
+#   ROBLOX_API_KEY  = an Open Cloud API key with Assets read + write
+#   ROBLOX_USER_ID  = your Roblox user ID (the number in your profile link)
+
+on:
+  workflow_dispatch:
+    inputs:
+      file_path:
+        description: "File, folder (e.g. pets), or comma-separated list (.fbx .glb .gltf, max 20 MB each)"
+        required: true
+        type: string
+      display_name:
+        description: "Optional base name on Roblox (leave empty to use each file name)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v4
+
+      - name: Upload models to Roblox
+        env:
+          ROBLOX_API_KEY: ${{ secrets.ROBLOX_API_KEY }}
+          ROBLOX_USER_ID: ${{ secrets.ROBLOX_USER_ID }}
+          RAW_INPUT: ${{ inputs.file_path }}
+          DISPLAY_NAME: ${{ inputs.display_name }}
+        run: |
+          set -uo pipefail
+          API_BASE="${API_BASE:-https://apis.roblox.com}"
+          POLL_SECONDS="${POLL_SECONDS:-5}"
+          SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+          if [ -z "${ROBLOX_API_KEY:-}" ] || [ -z "${ROBLOX_USER_ID:-}" ]; then
+            echo "Missing secret ROBLOX_API_KEY or ROBLOX_USER_ID (Settings > Secrets and variables > Actions)."
+            exit 1
+          fi
+
+          FILES=()
+          IFS=',' read -ra PARTS <<< "$RAW_INPUT"
+          for raw_part in "${PARTS[@]}"; do
+            part="$(echo "$raw_part" | xargs)"
+            [ -z "$part" ] && continue
+
+            if [ -d "$part" ]; then
+              while IFS= read -r -d '' found; do
+                FILES+=("$found")
+              done < <(find "$part" -type f \( -iname "*.fbx" -o -iname "*.glb" -o -iname "*.gltf" \) -print0 | sort -z)
+            elif [[ "$part" == *"*"* || "$part" == *"?"* ]]; then
+              shopt -s nullglob nocaseglob
+              matches=( $part )
+              shopt -u nullglob nocaseglob
+              for m in "${matches[@]}"; do
+                [ -f "$m" ] && FILES+=("$m")
+              done
+            else
+              FILES+=("$part")
+            fi
+          done
+
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "No matching files found for: $RAW_INPUT"
+            exit 1
+          fi
+
+          echo "Found ${#FILES[@]} file(s) to process."
+          REPORT_ROWS=""
+          FAIL_COUNT=0
+
+          for FILE_PATH in "${FILES[@]}"; do
+            echo "----------------------------------------"
+            echo "Processing: $FILE_PATH"
+
+            if [ ! -f "$FILE_PATH" ]; then
+              echo "File not found in the repo: $FILE_PATH"
+              REPORT_ROWS="${REPORT_ROWS}| \`$FILE_PATH\` | - | Failed (file not found) |\n"
+              FAIL_COUNT=$((FAIL_COUNT + 1))
+              continue
+            fi
+
+            case "$FILE_PATH" in
+              *";"*|*","*|*'"'*)
+                echo "File name must not contain ; , or quotes: $FILE_PATH"
+                REPORT_ROWS="${REPORT_ROWS}| \`$FILE_PATH\` | - | Failed (invalid characters) |\n"
+                FAIL_COUNT=$((FAIL_COUNT + 1))
+                continue
+                ;;
+            esac
+
+            SIZE=$(stat -c %s "$FILE_PATH")
+            if [ "$SIZE" -gt 20000000 ]; then
+              echo "The file is larger than 20 MB ($SIZE bytes): $FILE_PATH"
+              REPORT_ROWS="${REPORT_ROWS}| \`$FILE_PATH\` | - | Failed (over 20 MB) |\n"
+              FAIL_COUNT=$((FAIL_COUNT + 1))
+              continue
+            fi
+
+            case "${FILE_PATH,,}" in
+              *.fbx) TYPE="model/fbx" ;;
+              *.glb) TYPE="model/gltf-binary" ;;
+              *.gltf) TYPE="model/gltf+json" ;;
+              *)
+                echo "Use a .fbx, .glb or .gltf file: $FILE_PATH"
+                REPORT_ROWS="${REPORT_ROWS}| \`$FILE_PATH\` | - | Failed (unsupported format) |\n"
+                FAIL_COUNT=$((FAIL_COUNT + 1))
+                continue
+                ;;
+            esac
+
+            BASE_NAME=$(basename "$FILE_PATH")
+            STEM="${BASE_NAME%.*}"
+            if [ "${#FILES[@]}" -eq 1 ] && [ -n "$DISPLAY_NAME" ]; then
+              ITEM_NAME="$DISPLAY_NAME"
+            elif [ -n "$DISPLAY_NAME" ]; then
+              ITEM_NAME="$DISPLAY_NAME - $STEM"
+            else
+              ITEM_NAME="$STEM"
+            fi
+
+            REQUEST=$(jq -n --arg name "$ITEM_NAME" --arg uid "$ROBLOX_USER_ID" \
+              '{assetType: "Model", displayName: $name, description: "Uploaded from GitHub Actions", creationContext: {creator: {userId: $uid}}}')
+
+            echo "Uploading $FILE_PATH ($SIZE bytes) as '$ITEM_NAME' ..."
+            RESPONSE=$(curl -sS --fail-with-body -X POST "$API_BASE/assets/v1/assets" \
+              -H "x-api-key: $ROBLOX_API_KEY" \
+              --form-string "request=$REQUEST" \
+              -F "fileContent=@$FILE_PATH;type=$TYPE" 2>&1)
+
+            if [ $? -ne 0 ]; then
+              echo "Upload request failed: $RESPONSE"
+              REPORT_ROWS="${REPORT_ROWS}| \`$FILE_PATH\` | - | Failed (upload request) |\n"
+              FAIL_COUNT=$((FAIL_COUNT + 1))
+              continue
+            fi
+
+            OP_PATH=$(echo "$RESPONSE" | jq -r '.path // empty')
+            if [ -z "$OP_PATH" ]; then
+              echo "Unexpected answer from Roblox: $RESPONSE"
+              REPORT_ROWS="${REPORT_ROWS}| \`$FILE_PATH\` | - | Failed (bad response) |\n"
+              FAIL_COUNT=$((FAIL_COUNT + 1))
+              continue
+            fi
+
+            ASSET_ID=""
+            ITEM_ERROR=""
+            for i in $(seq 1 60); do
+              sleep "$POLL_SECONDS"
+              STATUS=$(curl -sS --fail-with-body "$API_BASE/assets/v1/$OP_PATH" -H "x-api-key: $ROBLOX_API_KEY" 2>&1)
+              if [ $? -ne 0 ]; then
+                ITEM_ERROR="status check failed"
+                break
+              fi
+              if [ "$(echo "$STATUS" | jq -r '.done // false')" = "true" ]; then
+                if echo "$STATUS" | jq -e '.error' > /dev/null; then
+                  ITEM_ERROR=$(echo "$STATUS" | jq -r '.error.message // "rejected by Roblox"')
+                  echo "Roblox rejected $FILE_PATH: $ITEM_ERROR"
+                else
+                  ASSET_ID=$(echo "$STATUS" | jq -r '.response.assetId // (.response.path // "" | sub("assets/"; ""))')
+                fi
+                break
+              fi
+              echo "Still processing $BASE_NAME ($i) ..."
+            done
+
+            if [ -n "$ITEM_ERROR" ]; then
+              REPORT_ROWS="${REPORT_ROWS}| \`$FILE_PATH\` | - | Failed ($ITEM_ERROR) |\n"
+              FAIL_COUNT=$((FAIL_COUNT + 1))
+            elif [ -z "$ASSET_ID" ]; then
+              echo "Timed out waiting for asset ID: $FILE_PATH"
+              REPORT_ROWS="${REPORT_ROWS}| \`$FILE_PATH\` | Pending | Check Creator Dashboard |\n"
+              FAIL_COUNT=$((FAIL_COUNT + 1))
+            else
+              echo "ASSET ID for $FILE_PATH: $ASSET_ID"
+              REPORT_ROWS="${REPORT_ROWS}| \`$FILE_PATH\` | \`$ASSET_ID\` | Success |\n"
+            fi
+          done
+
+          {
+            echo "## Roblox Batch Upload Summary"
+            echo ""
+            echo "| File | Asset ID | Status |"
+            echo "| --- | --- | --- |"
+            printf "%b" "$REPORT_ROWS"
+          } >> "$SUMMARY_FILE"
+
+          if [ "$FAIL_COUNT" -gt 0 ]; then
+            echo "Completed with $FAIL_COUNT failure(s)."
+            exit 1
+          fi
